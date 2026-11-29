@@ -7,7 +7,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from backend import server as api
-from backend.sliding_window import SlidingWindowLimiter
+
+SESSION = "a" * 32
 
 
 class QuietHandler(api.TrafficGovernorServer):
@@ -30,23 +31,14 @@ class AlgorithmIntegrationTests(unittest.TestCase):
         cls.thread.join(timeout=2)
 
     def setUp(self):
-        api.policy.clear()
-        api.policy.update(algorithm='token_bucket', capacity=3, refill_rate=1,
-                          window_limit=3, window_seconds=10)
-        api.clients.clear()
-        api.sliding_limiter = SlidingWindowLimiter(3, 10)
-        api.metrics.clear()
-        api.metrics.update(total=0, allowed=0, denied=0)
-        api.request_logs.clear()
-        api.client_metrics.clear()
-        api.latency_samples.clear()
-        api.latency_by_minute.clear()
-        api.request_volume.clear()
+        # Each test starts with a fresh demo session.
+        api.sessions.clear()
 
     def call(self, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
         req = Request(f'http://127.0.0.1:{self.port}{path}', data=data,
-                      headers={'Content-Type':'application/json'} if data else {},
+                      headers={'X-TG-Session': SESSION,
+                               **({'Content-Type':'application/json'} if data else {})},
                       method='POST' if data else 'GET')
         try:
             with urlopen(req, timeout=2) as response:
@@ -61,7 +53,7 @@ class AlgorithmIntegrationTests(unittest.TestCase):
 
     def test_default_token_bucket_contract(self):
         self.assertEqual(self.call('/policy')[2]['algorithm'], 'token_bucket')
-        self.call('/policy', {'algorithm':'token_bucket', 'capacity':2, 'refill_rate':0.01})
+        self.call('/policy', {'algorithm':'token_bucket', 'capacity':2, 'refill_rate':1})
         outputs = [self.call('/check?client_id=A') for _ in range(3)]
         self.assertEqual([r[0] for r in outputs], [200, 200, 429])
         self.assertEqual(outputs[2][2]['algorithm'], 'token_bucket')
@@ -90,7 +82,7 @@ class AlgorithmIntegrationTests(unittest.TestCase):
         self.call('/policy', {'algorithm':'sliding_window','window_limit':1,'window_seconds':10})
         self.assertEqual(self.call('/check?client_id=A')[0], 200)
         self.assertEqual(self.call('/check?client_id=A')[0], 429)
-        self.call('/policy', {'algorithm':'token_bucket','capacity':1,'refill_rate':0.01})
+        self.call('/policy', {'algorithm':'token_bucket','capacity':1,'refill_rate':1})
         self.assertEqual(self.call('/check?client_id=A')[0], 200)
         self.assertEqual(self.call('/check?client_id=A')[0], 429)
         self.assertEqual(self.call('/metrics')[2]['total'], 4)
@@ -109,9 +101,16 @@ class AlgorithmIntegrationTests(unittest.TestCase):
             {'algorithm':'sliding_window','window_limit':2,'window_seconds':0},
             {'algorithm':'token_bucket','capacity':1,'refill_rate':-1},
             {'algorithm':'token_bucket','capacity':0,'refill_rate':1},
+            {'algorithm':'token_bucket','capacity':1,'refill_rate':0.5},
         ]:
             self.assertEqual(self.call('/policy',invalid)[0], 400)
             self.assertEqual(self.call('/policy')[2], before)
+
+    def test_sessions_are_isolated(self):
+        self.call('/policy', {'algorithm':'token_bucket','capacity':5,'refill_rate':2})
+        other = Request(f'http://127.0.0.1:{self.port}/policy', headers={'X-TG-Session': 'b' * 32})
+        with urlopen(other, timeout=2) as response:
+            self.assertEqual(json.loads(response.read())['capacity'], 3)
 
     def test_legacy_token_bucket_update(self):
         code, _, value = self.call('/policy',{'capacity':5,'refill_rate':2})

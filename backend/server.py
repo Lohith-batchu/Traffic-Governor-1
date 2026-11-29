@@ -243,6 +243,9 @@ class TrafficGovernorServer(BaseHTTPRequestHandler):
                 # Add this interval to the API response
                 response_data["volume"].append({
                     "minute": label,
+                    "timestamp": datetime.fromtimestamp(
+                        minute * 60, timezone.utc
+                    ).isoformat(),
                     "requests": count
                 })
 
@@ -755,9 +758,7 @@ class TrafficGovernorServer(BaseHTTPRequestHandler):
                 refill_rate = data.get("refill_rate", self.state.policy["refill_rate"])
                 if type(capacity) is not int or not 1 <= capacity <= 10000:
                     raise ValueError("Invalid capacity")
-                if (type(refill_rate) not in (int, float)
-                        or not math.isfinite(refill_rate)
-                        or not 0 < refill_rate <= 1000):
+                if type(refill_rate) is not int or not 1 <= refill_rate <= 1000:
                     raise ValueError("Invalid refill rate")
                 updated["capacity"] = capacity
                 updated["refill_rate"] = refill_rate

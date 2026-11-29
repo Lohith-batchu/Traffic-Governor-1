@@ -18,8 +18,34 @@ The project aims to make rate-limiting behavior easier to understand and test wi
 
 ### Technology Stack
 
-- **Frontend:** HTML, CSS, JavaScript, Bootstrap 5
-- **Backend:** Python, Flask
+- **Frontend:** React, TypeScript, Vite (an earlier HTML/Bootstrap version is in `frontend/`)
+- **Backend:** Python (`http.server`)
 - **Data Analysis:** Pandas, Matplotlib
 
 TrafficGovernor is being developed as an educational and testing prototype to demonstrate how rate limiting can help protect APIs from excessive traffic and improve service reliability.
+
+## Run Locally
+
+Run the backend from the project folder:
+
+```bash
+python3 backend/server.py
+```
+
+In a second terminal, start the frontend:
+
+```bash
+cd TG_FINAL_RELEASE
+npm install
+npm run dev
+```
+
+Open http://localhost:5173.
+
+## Run Tests
+
+From the project folder, with pandas and matplotlib installed:
+
+```bash
+python3 -m unittest backend.test_sliding_window backend.test_algorithm_integration backend.test_analysis backend.test_request_history
+```

@@ -1587,6 +1587,9 @@ tbody tr:hover {
   display: grid;
   place-items: center;
 }
+.toast.error span {
+  background: #d92d20;
+}
 @keyframes toast-in {
   from {
     transform: translateY(12px);

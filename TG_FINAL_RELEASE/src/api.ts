@@ -61,7 +61,7 @@ export type MetricsResponse = {
   avg_latency_ms?: number | null;
   p95_latency_ms: number | null;
   latency_sample_count?: number;
-  volume?: Array<{ minute: string; requests: number }>;
+  volume?: Array<{ minute: string; timestamp?: string; requests: number }>;
   clients?: Record<string, ClientMetrics>;
   logs?: BackendLog[];
   log_total?: number;

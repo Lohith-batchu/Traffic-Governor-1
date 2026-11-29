@@ -7,7 +7,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from backend import server as api
-from backend.sliding_window import SlidingWindowLimiter
+
+SESSION = "a" * 32
 
 
 class QuietHistoryHandler(api.TrafficGovernorServer):
@@ -30,23 +31,14 @@ class HistoryIntegrationTests(unittest.TestCase):
         cls.thread.join(timeout=2)
 
     def setUp(self):
-        api.policy.clear()
-        api.policy.update(algorithm="token_bucket", capacity=3, refill_rate=1,
-                          window_limit=3, window_seconds=10)
-        api.clients.clear()
-        api.sliding_limiter = SlidingWindowLimiter(3, 10)
-        api.metrics.clear()
-        api.metrics.update(total=0, allowed=0, denied=0)
-        api.request_logs.clear()
-        api.client_metrics.clear()
-        api.latency_samples.clear()
-        api.latency_by_minute.clear()
-        api.request_volume.clear()
+        # Each test starts with a fresh demo session.
+        api.sessions.clear()
 
     def call(self, path, payload=None):
         body = json.dumps(payload).encode() if payload is not None else None
         req = Request(f"http://127.0.0.1:{self.port}{path}", data=body,
-                      headers={"Content-Type": "application/json"} if body else {},
+                      headers={"X-TG-Session": SESSION,
+                               **({"Content-Type": "application/json"} if body else {})},
                       method="POST" if body else "GET")
         try:
             with urlopen(req, timeout=3) as response:
@@ -87,7 +79,7 @@ class HistoryIntegrationTests(unittest.TestCase):
         self.assertEqual([self.call("/check?client_id=A")[0]
                           for _ in range(4)], [200, 200, 429, 429])
         self.call("/policy", {"algorithm": "token_bucket", "capacity": 1,
-                               "refill_rate": 0.0001})
+                               "refill_rate": 1})
         self.assertEqual([self.call("/check?client_id=A")[0]
                           for _ in range(3)], [200, 429, 429])
 

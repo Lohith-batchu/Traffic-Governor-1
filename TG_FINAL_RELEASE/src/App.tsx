@@ -1439,9 +1439,6 @@ function About() {
             <b>Need help?</b> Each browser tab has its own demo session. Counters reset after 30 minutes of inactivity or a backend restart.
           </span>
         </div>
-        <a href="mailto:help@trafficgovernor.dev">
-          Contact support <Icon name="arrow" size={15} />
-        </a>
       </Card>
     </>
   );

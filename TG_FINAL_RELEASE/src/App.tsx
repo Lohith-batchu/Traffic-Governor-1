@@ -1,5 +1,7 @@
-import { Component, useEffect, useMemo, useRef, useState } from "react";
+import { Component, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import "./enter-trafficgovernor.css";
+import { runBurst } from "./burst";
+import { ROUTES, pageFromHash } from "./routing";
 import {
   getMetrics, getPolicy, savePolicy as saveBackendPolicy, getLogs,
   checkRequest, getRole, setBackendRole, resetClientMetrics,
@@ -182,10 +184,10 @@ const NOTIFICATION_STORAGE_KEY = "trafficgovernor_notifications";
 const CURRENT_SCREEN_KEY = "trafficgovernor_current_screen";
 const CURRENT_PAGE_KEY = "trafficgovernor_current_page";
 
-const nav: { label: Page; icon: IconName }[] = [
+const nav: { label: Page; icon: IconName; badge?: string }[] = [
   { label: "Dashboard", icon: "grid" },
   { label: "Policy Settings", icon: "sliders" },
-  { label: "Traffic Simulator", icon: "bolt" },
+  { label: "Traffic Simulator", icon: "bolt", badge: "LAB" },
   { label: "Metrics", icon: "chart" },
   { label: "Analysis Report", icon: "report" },
   { label: "About / Help", icon: "help" },
@@ -296,7 +298,12 @@ function buildClientRows(history: SimulationDecision[]) {
 }
 
 type Policy = { algorithm: "token" | "sliding"; capacity: number; refill: number; window: number; scope: "client" };
-const defaultPolicy: Policy = { algorithm: "token", capacity: 100, refill: 10, window: 60, scope: "client" };
+// Must match the starting policy in backend/server.py (SessionState.policy).
+const defaultPolicy: Policy = { algorithm: "token", capacity: 3, refill: 1, window: 10, scope: "client" };
+// An empty number box is held as NaN, so it stays empty instead of snapping to 0.
+const readNumber = (value: string) => (value === "" ? NaN : Number(value));
+const showNumber = (value: number) => (Number.isNaN(value) ? "" : value);
+const LIMITS_HELP = "Use whole numbers: limit 1–10,000, refill 1–1,000, window 1–86,400 seconds.";
 const isValidPolicy = (p: Policy) =>
   Number.isInteger(p.capacity) && p.capacity >= 1 && p.capacity <= 10000 &&
   Number.isInteger(p.refill) && p.refill >= 1 && p.refill <= 1000 &&
@@ -377,7 +384,7 @@ function TrafficChart({ volume = [] }: { volume?: Array<{ minute: string; timest
     ? volume.map((p, i) => `${(i / (volume.length - 1) * 720).toFixed(1)},${(137 - p.requests / maxValue * 115).toFixed(1)}`).join(" ")
     : "0,137 720,137";
   return <div className="chart-wrap">
-    <svg viewBox="0 0 720 160" preserveAspectRatio="none" role="img" aria-label="Total incoming requests per minute, from the Python backend">
+    <svg viewBox="0 0 720 160" preserveAspectRatio="none" role="img" aria-label="Total incoming requests per minute">
       {[20, 55, 90, 125].map(y => <line key={y} x1="0" x2="720" y1={y} y2={y} className="gridline"/>)}
       <polyline points={plot} className="line allowed-line" />
     </svg>
@@ -417,7 +424,7 @@ const kpis = [
     label: "Total Requests",
     value: displayCount(total),
     delta: "Live",
-    note: "Requests recorded by Python",
+    note: "Requests recorded",
     icon: "server" as IconName,
   },
   {
@@ -445,12 +452,12 @@ const kpis = [
     tone: "amber",
   },
   {
-    label: "P95 Latency",
+    label: "P95 Processing",
     value: liveMetrics?.p95_latency_ms == null
       ? "—"
       : `${liveMetrics.p95_latency_ms.toFixed(1)} ms`,
     delta: "Live",
-    note: "95th percentile latency",
+    note: "Limiter only, excludes network",
     icon: "clock" as IconName,
     tone: "blue",
   },
@@ -459,7 +466,7 @@ const kpis = [
     <>
       <PageHeader
         title="Dashboard"
-        description="Live requests evaluated by the Python TrafficGovernor backend."
+        description="Live requests evaluated by the TrafficGovernor rate limiter."
       >
         <div className="live-indicator">
           <span />
@@ -505,7 +512,7 @@ const kpis = [
           <div className="card-head">
             <div>
               <h2>Request traffic</h2>
-              <p>Live request volume from Python (total requests per minute)</p>
+              <p>Live request volume (total requests per minute)</p>
             </div>
             <div className="legend">
               <span>
@@ -546,7 +553,7 @@ const kpis = [
               <h2>Current policy</h2>
               <p>Per-client rate limit</p>
             </div>
-            {policyLoaded ? <Status type="live">Backend policy</Status> : <Status type="warn">Awaiting policy</Status>}
+            {policyLoaded ? <Status type="live">Active policy</Status> : <Status type="warn">Awaiting policy</Status>}
           </div>
           {policyLoaded && <div className="policy-visual">
             <div className="bucket">
@@ -587,7 +594,7 @@ const kpis = [
         <div className="card-head">
           <div>
             <h2>Recent requests</h2>
-            <p>Latest gateway decisions across all clients</p>
+            <p>Latest rate-limit decisions across all clients</p>
           </div>
           <button className="link-btn" onClick={() => goTo("Metrics")}>
             View all metrics <Icon name="arrow" size={15} />
@@ -610,7 +617,7 @@ function RequestTable({ logs }: { logs: SimulationDecision[] }) {
             <th>Endpoint</th>
             <th>Decision</th>
             <th>Code</th>
-            <th>Latency</th>
+            <th>Processing time</th>
           </tr>
         </thead>
         <tbody>
@@ -656,6 +663,7 @@ function Field({
 function PolicySettings({ notify, policy, onSave }: { notify: (s: string, isError?: boolean) => void; policy: Policy; onSave: (p: Policy) => Promise<void> }) {
   const [form, setForm] = useState<Policy>(policy);
   const [saving, setSaving] = useState(false);
+  const valid = isValidPolicy(form);
   useEffect(() => { setForm(policy); }, [policy]);
   const set = (key: keyof typeof form, value: string | number) =>
     setForm((f) => ({ ...f, [key]: value }));
@@ -723,8 +731,8 @@ function PolicySettings({ notify, policy, onSave }: { notify: (s: string, isErro
                   <input
                     type="number"
                     min="1"
-                    value={form.capacity}
-                    onChange={(e) => set("capacity", +e.target.value)}
+                    value={showNumber(form.capacity)}
+                    onChange={(e) => set("capacity", readNumber(e.target.value))}
                   />
                   <span>{form.algorithm === "token" ? "tokens" : "requests"}</span>
                 </div>
@@ -734,8 +742,8 @@ function PolicySettings({ notify, policy, onSave }: { notify: (s: string, isErro
                   <input
                     type="number"
                     min="1"
-                    value={form.refill}
-                    onChange={(e) => set("refill", +e.target.value)}
+                    value={showNumber(form.refill)}
+                    onChange={(e) => set("refill", readNumber(e.target.value))}
                   />
                   <span>tokens/sec</span>
                 </div>
@@ -745,8 +753,8 @@ function PolicySettings({ notify, policy, onSave }: { notify: (s: string, isErro
                   <input
                     type="number"
                     min="1"
-                    value={form.window}
-                    onChange={(e) => set("window", +e.target.value)}
+                    value={showNumber(form.window)}
+                    onChange={(e) => set("window", readNumber(e.target.value))}
                   />
                   <span>seconds</span>
                 </div>
@@ -776,7 +784,7 @@ function PolicySettings({ notify, policy, onSave }: { notify: (s: string, isErro
               className="btn primary"
               disabled={saving}
               onClick={async () => {
-                if (!isValidPolicy(form)) { notify("Limits must be whole numbers greater than 0", true); return; }
+                if (!valid) { notify(LIMITS_HELP, true); return; }
                 setSaving(true);
                 try { await onSave(form); }
                 catch (err) { notify(`Save failed: ${err instanceof Error ? err.message : "Server unavailable"}`, true); }
@@ -784,7 +792,7 @@ function PolicySettings({ notify, policy, onSave }: { notify: (s: string, isErro
               }}
             >
               <Icon name="check" size={16} />
-              {saving ? "Saving..." : "Save to Python backend"}
+              {saving ? "Saving..." : "Save policy"}
             </button>
           </div>
         </Card>
@@ -794,20 +802,20 @@ function PolicySettings({ notify, policy, onSave }: { notify: (s: string, isErro
             <p className="sub">Estimated behavior with current settings</p>
             <div className="preview-metric">
               <span>Steady throughput</span>
-              <strong>{form.algorithm === "token" ? `${form.refill} req/s` : `${form.capacity} requests / ${form.window}s`}</strong>
+              <strong>{!valid ? "—" : form.algorithm === "token" ? `${form.refill} req/s` : `${form.capacity} requests / ${form.window}s`}</strong>
             </div>
             <div className="preview-metric">
               <span>Maximum burst</span>
-              <strong>{form.capacity} requests</strong>
+              <strong>{valid ? `${form.capacity} requests` : "—"}</strong>
             </div>
             <div className="preview-metric">
               <span>Recovery time</span>
-              <strong>{form.algorithm === "token" ? (form.refill > 0 ? Math.round(form.capacity / form.refill) : "—") : form.window} seconds</strong>
+              <strong>{!valid ? "—" : `${form.algorithm === "token" ? Math.ceil(form.capacity / form.refill) : form.window} seconds`}</strong>
             </div>
             <div className="callout">
               <Icon name="info" size={17} />
-              <p>
-                {form.algorithm === "token" ? <>A client can burst up to <b>{form.capacity} requests</b> and refill at <b>{form.refill} tokens/sec</b>.</> : <>A client may make <b>{form.capacity} requests</b> per rolling <b>{form.window}-second</b> window.</>}
+              <p role={valid ? undefined : "alert"}>
+                {!valid ? LIMITS_HELP : form.algorithm === "token" ? <>A client can burst up to <b>{form.capacity} requests</b> and refill at <b>{form.refill} tokens/sec</b>.</> : <>A client may make <b>{form.capacity} requests</b> per rolling <b>{form.window}-second</b> window.</>}
               </p>
             </div>
           </Card>
@@ -818,7 +826,7 @@ function PolicySettings({ notify, policy, onSave }: { notify: (s: string, isErro
             <div>
               <h3>Safe deployment</h3>
               <p>
-                Saved settings apply to this tab's demo session on the Python backend. No production gateway is connected.
+                Saved settings apply only to this tab's demo session. No production gateway is connected.
               </p>
             </div>
           </Card>
@@ -829,13 +837,11 @@ function PolicySettings({ notify, policy, onSave }: { notify: (s: string, isErro
 }
 
 function Simulator({
-  onLogs,
   notify,
   policy,
   onEvent,
   onSimulation,
 }: {
-  onLogs: (logs: typeof baseLogs) => void;
   notify: (s: string, isError?: boolean) => void;
   policy: Policy;
   onEvent: (kind: DemoNotification["kind"], title: string, description: string) => void;
@@ -847,48 +853,56 @@ function Simulator({
     [rate, setRate] = useState(25),
     [running, setRunning] = useState(false);
   const [results, setResults] = useState<SimulationDecision[]>([]);
+  const [achievedRate, setAchievedRate] = useState<number | null>(null);
+  const [interrupted, setInterrupted] = useState(false);
+  const validCount = Number.isInteger(count) && count >= 1 && count <= 500;
+  const validRate = Number.isFinite(rate) && rate > 0;
   const run = async () => {
     const cleanClient = client.trim();
-    if (!cleanClient || cleanClient.length > 80 || !Number.isInteger(count) || count < 1 || count > 500 || !Number.isFinite(rate) || rate <= 0) {
+    if (!cleanClient || cleanClient.length > 80 || !validCount || !validRate) {
       notify("Enter a valid client ID (1–80 chars), 1–500 requests and a positive send rate", true);
       return;
     }
     setRunning(true);
     setResults([]);
-    const next: SimulationDecision[] = [];
+    setAchievedRate(null);
+    setInterrupted(false);
     try {
-      for (let i = 0; i < count; i++) {
-        const began = performance.now();
-        const response = await checkRequest(cleanClient);
-        const latency = Math.round((performance.now() - began) * 100) / 100;
-        const item: SimulationDecision = {
-          time: new Date().toLocaleTimeString("en-GB", { hour12: false }),
-          client: cleanClient,
-          // The Python limiter checks /check; the chosen endpoint is a descriptive label only.
-          endpoint: "/check",
-          status: response.allowed ? "Allowed" : "Denied",
-          code: response.status,
-          latency,
-          tokensRemaining: response.tokens_remaining ?? response.remaining ?? undefined,
-          retryAfterMs: response.retry_after_ms ?? undefined,
-        };
-        next.push(item);
-        setResults([...next]);
-        if (i < count - 1) {
-          const remainingMs = Math.max(0, 1000 / rate - (performance.now() - began));
-          if (remainingMs > 0) await new Promise<void>(resolve => setTimeout(resolve, remainingMs));
-        }
+      const outcome = await runBurst<SimulationDecision>({
+        count,
+        rate,
+        onProgress: setResults,
+        send: async () => {
+          const began = performance.now();
+          const time = new Date().toLocaleTimeString("en-GB", { hour12: false });
+          const response = await checkRequest(cleanClient);
+          return {
+            time,
+            client: cleanClient,
+            // The limiter checks /check; the chosen endpoint is a descriptive label only.
+            endpoint: "/check",
+            status: response.allowed ? "Allowed" : "Denied",
+            code: response.status,
+            latency: Math.round((performance.now() - began) * 100) / 100,
+            tokensRemaining: response.tokens_remaining ?? response.remaining ?? undefined,
+            retryAfterMs: response.retry_after_ms ?? undefined,
+          };
+        },
+      });
+      const next = outcome.results;
+      setAchievedRate(outcome.achievedRate);
+      if (next.length) onSimulation(next);
+      if (outcome.error) {
+        setInterrupted(true);
+        const reason = outcome.error instanceof Error ? outcome.error.message : "Server unavailable";
+        notify(`Simulation interrupted after ${next.length} requests: ${reason}`, true);
+        return;
       }
-      onSimulation(next);
-      onLogs([...next].reverse().slice(0, 20));
       const allowedCount = next.filter(x => x.code === 200).length;
       const deniedCount = next.length - allowedCount;
       onEvent("simulation", "API burst complete", `${count} real /check requests for ${cleanClient}: ${allowedCount} allowed, ${deniedCount} denied.`);
       if (deniedCount > 0) onEvent("limit", "Rate limit reached", `${deniedCount} of ${count} requests were denied with HTTP 429.`);
-      notify(`Python API: ${allowedCount} allowed, ${deniedCount} denied`);
-    } catch (err) {
-      notify(`Simulation interrupted after ${next.length} requests: ${err instanceof Error ? err.message : "Backend unavailable"}`, true);
-      if (next.length) { onSimulation(next); onLogs([...next].reverse().slice(0, 20)); }
+      notify(`Burst complete: ${allowedCount} allowed, ${deniedCount} denied`);
     } finally { setRunning(false); }
   };
   const allowed = results.filter((r) => r.code === 200).length,
@@ -897,11 +911,11 @@ function Simulator({
     <>
       <PageHeader
         title="Traffic Simulator"
-        description="Send real HTTP requests to the Python rate limiter and inspect each decision."
+        description="Send real HTTP requests to the rate limiter and inspect each decision."
       >
         <div className="sandbox">
           <span />
-          Python demo API
+          Demo API
         </div>
       </PageHeader>
       <div className="sim-layout">
@@ -916,7 +930,7 @@ function Simulator({
             <Field label="Client ID" hint="Rate limits are tracked by this identifier">
               <input value={client} onChange={(e) => setClient(e.target.value)} />
             </Field>
-            <Field label="Target endpoint (display only; Python checks /check)">
+            <Field label="Target endpoint (label only)" hint="All requests are evaluated by the /check API">
               <select value={endpoint} onChange={(e) => setEndpoint(e.target.value)}>
                 <option>/api/v1/orders</option>
                 <option>/api/v1/products</option>
@@ -930,13 +944,13 @@ function Simulator({
                   type="number"
                   min="1"
                   max="500"
-                  value={count}
-                  onChange={(e) => setCount(+e.target.value)}
+                  value={showNumber(count)}
+                  onChange={(e) => setCount(readNumber(e.target.value))}
                 />
               </Field>
               <Field label="Request rate">
                 <div className="input-suffix">
-                  <input type="number" min="1" value={rate} onChange={(e) => setRate(+e.target.value)} />
+                  <input type="number" min="1" value={showNumber(rate)} onChange={(e) => setRate(readNumber(e.target.value))} />
                   <span>req/sec</span>
                 </div>
               </Field>
@@ -946,7 +960,7 @@ function Simulator({
                 <Icon name="bolt" size={18} />
                 <span>Estimated duration</span>
               </div>
-              <strong>{rate > 0 ? (count / rate).toFixed(1) : "—"} seconds</strong>
+              <strong>{validCount && validRate ? `${(count / rate).toFixed(1)} seconds` : "—"}</strong>
             </div>
             <button className="btn primary full" onClick={run} disabled={running}>
               {running ? (
@@ -967,9 +981,13 @@ function Simulator({
           <div className="card-head border">
             <div>
               <h2>Live response stream</h2>
-              <p>Real HTTP 200/429 responses appear as the Python backend processes the burst.</p>
+              <p>Real HTTP 200/429 responses appear as the limiter processes the burst.</p>
             </div>
-            {results.length > 0 ? (
+            {running ? (
+              <span className="waiting">Sending…</span>
+            ) : interrupted ? (
+              <Status type="warn">Interrupted</Status>
+            ) : results.length > 0 ? (
               <Status type="live">Complete</Status>
             ) : (
               <span className="waiting">Waiting</span>
@@ -981,7 +999,7 @@ function Simulator({
                 <Icon name="bolt" size={24} />
               </div>
               <h3>Ready to simulate</h3>
-              <p>Configure a traffic pattern and send a burst to see live Python decisions.</p>
+              <p>Configure a traffic pattern and send a burst to see live decisions.</p>
             </div>
           ) : (
             <>
@@ -1004,6 +1022,9 @@ function Simulator({
                   </span>
                 </div>
               </div>
+              {achievedRate !== null && (
+                <p className="achieved-rate" role="status">Actual send rate: {achievedRate.toFixed(1)} requests/sec</p>
+              )}
               <div className="console-list">
                 {results.map((r, i) => (
                   <div className="console-row" key={i}>
@@ -1029,8 +1050,8 @@ function Simulator({
         <div>
           <h3>How simulation works</h3>
           <p>
-            Requests are sent to the Python /check API and DO update the backend's
-            in-memory rate-limit counters. No production services are contacted.
+            Requests are sent on a timer to the /check API without waiting for earlier replies,
+            and they update this session's rate-limit counters. No production services are contacted.
           </p>
         </div>
         <code>Live /check calls · HTTP 200 / 429</code>
@@ -1067,19 +1088,19 @@ function Metrics({ notify, metrics, onResetClient }: {
     const url = URL.createObjectURL(new Blob([csv], { type:"text/csv" }));
     const a = document.createElement("a"); a.href=url; a.download="traffic-metrics-live.csv"; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    notify("CSV export generated from Python client metrics");
+    notify("CSV export created");
   };
   return <>
-    <PageHeader title="Metrics" description="Real per-client request counters from the Python backend.">
+    <PageHeader title="Metrics" description="Live per-client request counters.">
       <button className="btn secondary" onClick={exportCsv} disabled={!metrics}>
         <Icon name="download" size={16}/> Export CSV
       </button>
     </PageHeader>
-    <p className="demo-data-disclosure">Live Python counters. Resetting one client's displayed metrics does not reset global history or token state. Per-client latency is not provided by this API.</p>
+    <p className="demo-data-disclosure">Resetting a client clears its counters here. It does not reset overall history or its remaining limit.</p>
     <div className="metric-summary">
       <Card><span>Total clients</span><strong>{metrics ? clientsList.length : "—"}</strong><small>Clients recorded in this session</small></Card>
       <Card><span>Recorded requests</span><strong>{metrics ? metrics.total.toLocaleString() : "—"}</strong><small>HTTP 200 + 429 decisions in this session</small></Card>
-      <Card><span>Avg. latency</span><strong>{metrics?.avg_latency_ms == null ? "—" : `${metrics.avg_latency_ms.toFixed(2)} ms`}</strong><small>Recent Python processing samples</small></Card>
+      <Card><span>Avg. processing time</span><strong>{metrics?.avg_latency_ms == null ? "—" : `${metrics.avg_latency_ms.toFixed(2)} ms`}</strong><small>Limiter only, excludes network</small></Card>
       <Card><span>Rate limited clients</span><strong>{metrics ? clientsList.filter(c=>c.denied>0).length : "—"}</strong><small>With at least one denial</small></Card>
     </div>
     <Card className="table-card">
@@ -1089,13 +1110,13 @@ function Metrics({ notify, metrics, onResetClient }: {
         <select value={sort} onChange={e=>{setSort(e.target.value);setPageIndex(0);}}><option value="requests">Sort: Requests</option><option value="denied">Sort: Denied</option><option value="rate">Sort: Denial rate</option></select>
         <span className="row-count">{rows.length} clients</span>
       </div>
-      <div className="table-scroll"><table>
-        <thead><tr><th>Client ID</th><th>Total requests</th><th>Allowed</th><th>Denied</th><th>Denial rate</th><th>Avg. latency</th><th>Health</th><th>Reset</th></tr></thead>
+      <div className="table-scroll"><table className="metrics-table">
+        <thead><tr><th>Client ID</th><th>Total requests</th><th>Allowed</th><th>Denied</th><th>Denial rate</th><th>Health</th><th>Reset</th></tr></thead>
         <tbody>{visibleRows.map(r => <tr key={r.id}>
           <td className="client-cell"><span className="client-icon"><Icon name="server" size={15}/></span><span className="mono">{r.id}</span></td>
           <td><b>{r.requests.toLocaleString()}</b></td><td>{r.allowed.toLocaleString()}</td><td>{r.denied.toLocaleString()}</td>
           <td><div className="rate-cell"><div><span style={{width:`${Math.min(100,parseFloat(r.rate))}%`}}/></div>{r.rate}</div></td>
-          <td>—</td><td><Status type={parseFloat(r.rate)>5?"warn":"ok"}>{parseFloat(r.rate)>5?"Review":"Healthy"}</Status></td>
+          <td><Status type={parseFloat(r.rate)>5?"warn":"ok"}>{parseFloat(r.rate)>5?"Review":"Healthy"}</Status></td>
           <td><button className="btn secondary" onClick={() => void onResetClient(r.id)}>Reset</button></td>
         </tr>)}</tbody>
       </table></div>
@@ -1146,7 +1167,7 @@ function LiveTrafficAnalysis({ metrics, logs, offline }: {
       <div className="live-analysis-heading">
         <div>
           <h2>Live Traffic Analysis</h2>
-          <p>HTTP 200/429 decisions from the running Python rate limiter, refreshed about every 5 seconds.</p>
+          <p>HTTP 200/429 decisions from the rate limiter, refreshed about every 5 seconds.</p>
         </div>
         <span className={`live-analysis-connection ${offline ? "offline" : ""}`} role="status">
           <span aria-hidden="true" />{offline ? "Backend disconnected" : "Connected · live data"}
@@ -1169,7 +1190,7 @@ function LiveTrafficAnalysis({ metrics, logs, offline }: {
               </div>
               <div className="live-analysis-legend"><span><i className="allowed" />HTTP 200 · {allowedPct.toFixed(1)}%</span><span><i className="denied" />HTTP 429 · {deniedPct.toFixed(1)}%</span></div>
             </>
-          ) : <div className="live-analysis-empty">{offline ? "Start the Python backend to load metrics." : "Send requests in Traffic Simulator to populate this chart."}</div>}
+          ) : <div className="live-analysis-empty">{offline ? "Metrics will appear when the server reconnects." : "Send requests in Traffic Simulator to populate this chart."}</div>}
         </div>
         <div className="live-analysis-panel">
           <h3>Recent request decisions</h3>
@@ -1183,8 +1204,8 @@ function LiveTrafficAnalysis({ metrics, logs, offline }: {
         </div>
       </div>
       <div className="live-analysis-panel live-analysis-latency">
-        <h3>Recent request latency</h3>
-        <p>Actual backend processing times for the latest {latency.length} requests (up to 40), in milliseconds.</p>
+        <h3>Recent processing time</h3>
+        <p>Time spent inside the limiter for the latest {latency.length} requests (up to 40), excluding network.</p>
         {latencyPoints.length ? (
           <svg viewBox="0 0 800 235" preserveAspectRatio="xMidYMid meet" role="img" aria-label={`Latency chart across ${latency.length} recent requests. Highest recorded latency ${maxLatency.toFixed(2)} milliseconds.`}>
             <line x1="55" y1="188" x2="760" y2="188" className="axis" />
@@ -1194,13 +1215,12 @@ function LiveTrafficAnalysis({ metrics, logs, offline }: {
             <text x="48" y="32" textAnchor="end" className="axis-label">{maxLatency.toFixed(1)}</text>
             <text x="48" y="112" textAnchor="end" className="axis-label">{(maxLatency / 2).toFixed(1)}</text>
             <text x="48" y="191" textAnchor="end" className="axis-label">0</text>
-            <text x="55" y="16" className="axis-label">Latency (ms)</text>
+            <text x="55" y="16" className="axis-label">Processing time (ms)</text>
             {latencyPoints.length > 1 && <polyline className="latency-line" points={latencyPoints.map(point => `${point.x},${point.y}`).join(" ")} />}
             {latencyPoints.map((point, index) => <circle key={index} className={point.item.status === 429 ? "denied-point" : "allowed-point"} cx={point.x} cy={point.y} r="4" />)}
             <text x="760" y="218" textAnchor="end" className="axis-label">Requests (oldest → newest)</text>
           </svg>
-        ) : <div className="live-analysis-empty">Latency appears once requests have been processed.</div>}
-        <p className="live-analysis-footnote">Live traffic is HTTP 200/429. The CSV-based HTTP 200/503 incident analysis below is separate and does not update automatically.</p>
+        ) : <div className="live-analysis-empty">Timings appear once requests have been processed.</div>}
       </div>
     </section>
   );
@@ -1222,102 +1242,59 @@ function AnalysisReport({ metrics, logs, metricsError }: {
     <>
       <PageHeader
         title="Analysis Report"
-        description="Offline CSV request-trace analysis, generated using Python, pandas and matplotlib."
-      >
-        <a className="btn secondary" href={statusImage} target="_blank" rel="noopener noreferrer">
-          <Icon name="arrow" size={16} /> Open status chart
-        </a>
-      </PageHeader>
+        description="Live rate-limit decisions, with a sample incident analysis in the appendix."
+      />
 
       <LiveTrafficAnalysis metrics={metrics} logs={logs} offline={metricsError || !metrics} />
 
-      <p className="demo-data-disclosure" role="status">
-        CSV-BASED ANALYSIS — These images were generated from local sample traces.
-        They are static report files, not live /metrics readings or proof of a real outage.
-      </p>
+      <details className="report-appendix">
+        <summary>
+          <span>Appendix: sample incident analysis</span>
+          <small>Static sample data, HTTP 200 and 503. Not live traffic.</small>
+        </summary>
 
-      <Card className="report-chart">
-        <div className="card-head">
-          <div>
-            <h2>HTTP status code distribution</h2>
-            <p>HTTP 200 (OK) versus HTTP 503 (Service Unavailable) in the trace CSV.</p>
+        <Card className="report-chart">
+          <div className="card-head">
+            <div>
+              <h2>HTTP status code distribution</h2>
+              <p>Successful (200) and service unavailable (503) responses in the sample trace.</p>
+            </div>
           </div>
-          <Status type="ok">Python report</Status>
-        </div>
-        {statusImageFailed ? (
-          <div className="no-results" role="alert">
-            Status distribution chart is missing. Copy reports/status_distribution.png
-            into TG_FINAL_RELEASE/public/reports/ and refresh this page.
-          </div>
-        ) : (
-          <a href={statusImage} target="_blank" rel="noopener noreferrer" aria-label="Open HTTP status distribution chart at full size">
-            <img
-              src={statusImage}
-              alt="Matplotlib chart showing the distribution of HTTP 200 and HTTP 503 responses in the sample trace CSV."
-              onError={() => setStatusImageFailed(true)}
-              style={{ display: "block", width: "100%", height: "auto", maxHeight: 520, objectFit: "contain", margin: "12px auto", borderRadius: 12, background: "#fff" }}
-            />
-          </a>
-        )}
-        <p className="demo-data-disclosure">
-          Read the exact request counts and percentages from the chart. HTTP 503
-          reports service unavailability; it is different from HTTP 429 returned by
-          the live rate limiter.
-        </p>
-      </Card>
+          {statusImageFailed ? (
+            <div className="no-results" role="alert">This chart is unavailable right now.</div>
+          ) : (
+            <a href={statusImage} target="_blank" rel="noopener noreferrer" aria-label="Open HTTP status distribution chart at full size">
+              <img
+                src={statusImage}
+                alt="Chart showing the distribution of HTTP 200 and HTTP 503 responses in the sample trace."
+                onError={() => setStatusImageFailed(true)}
+                style={{ display: "block", width: "100%", height: "auto", maxHeight: 520, objectFit: "contain", margin: "12px auto", borderRadius: 12, background: "#fff" }}
+              />
+            </a>
+          )}
+        </Card>
 
-      <Card className="report-chart">
-        <div className="card-head">
-          <div>
-            <h2>Latency before and after the recorded event</h2>
-            <p>Comparison of request latencies for the trace segments available in the CSV.</p>
+        <Card className="report-chart">
+          <div className="card-head">
+            <div>
+              <h2>Latency before and after the recorded event</h2>
+              <p>Request latency in the two parts of the sample trace.</p>
+            </div>
           </div>
-          <Status type="ok">Python report</Status>
-        </div>
-        {latencyImageFailed ? (
-          <div className="no-results" role="alert">
-            Latency comparison chart is missing. Copy reports/latency_comparison.png
-            into TG_FINAL_RELEASE/public/reports/ and refresh this page.
-          </div>
-        ) : (
-          <a href={latencyImage} target="_blank" rel="noopener noreferrer" aria-label="Open latency comparison chart at full size">
-            <img
-              src={latencyImage}
-              alt="Matplotlib visualization comparing recorded request latency before and after the event in the sample CSV."
-              onError={() => setLatencyImageFailed(true)}
-              style={{ display: "block", width: "100%", height: "auto", maxHeight: 520, objectFit: "contain", margin: "12px auto", borderRadius: 12, background: "#fff" }}
-            />
-          </a>
-        )}
-        <p className="demo-data-disclosure">
-          Interpret timing and before/after values only as supported by the actual
-          CSV and the chart axes. This demo does not implement a live circuit breaker.
-        </p>
-      </Card>
-
-      <div className="insight-grid">
-        <Card>
-          <div className="insight-head">
-            <span className="insight-icon blue"><Icon name="report" /></span>
-            <h3>Data source</h3>
-          </div>
-          <p>Local request-trace CSV, analyzed by <b>backend/analysis.py</b> with pandas.</p>
+          {latencyImageFailed ? (
+            <div className="no-results" role="alert">This chart is unavailable right now.</div>
+          ) : (
+            <a href={latencyImage} target="_blank" rel="noopener noreferrer" aria-label="Open latency comparison chart at full size">
+              <img
+                src={latencyImage}
+                alt="Chart comparing request latency before and after the recorded event in the sample trace."
+                onError={() => setLatencyImageFailed(true)}
+                style={{ display: "block", width: "100%", height: "auto", maxHeight: 520, objectFit: "contain", margin: "12px auto", borderRadius: 12, background: "#fff" }}
+              />
+            </a>
+          )}
         </Card>
-        <Card>
-          <div className="insight-head">
-            <span className="insight-icon good"><Icon name="chart" /></span>
-            <h3>Chart generation</h3>
-          </div>
-          <p>Matplotlib saves the two PNG charts in <b>reports/</b>. The React page displays copies in <b>public/reports/</b>.</p>
-        </Card>
-        <Card>
-          <div className="insight-head">
-            <span className="insight-icon warn"><Icon name="info" /></span>
-            <h3>Live vs offline</h3>
-          </div>
-          <p>The Simulator and Metrics use live <b>200/429</b> decisions. This offline trace report analyzes <b>200/503</b> responses.</p>
-        </Card>
-      </div>
+      </details>
     </>
   );
 }
@@ -1335,7 +1312,7 @@ function About() {
           <h2>See how rate limiting controls API traffic.</h2>
           <p>
             TrafficGovernor is an educational prototype that shows how rate limiting allows, bursts
-            and denies API requests using a Python backend.
+            and denies API requests.
           </p>
         </div>
         <div className="hero-shield">
@@ -1374,7 +1351,7 @@ function About() {
           </div>
           <h3>Observe outcomes</h3>
           <p>
-            Explore live request decisions, client health and backend processing latency.
+            Explore live request decisions, client health and limiter processing time.
           </p>
         </Card>
       </div>
@@ -1420,13 +1397,13 @@ function About() {
             <li>
               <span>3</span>
               <p>
-                <b>Inspect</b> metrics to compare client behavior and latency.
+                <b>Inspect</b> metrics to compare client behavior.
               </p>
             </li>
             <li>
               <span>4</span>
               <p>
-                <b>Analyze</b> the offline CSV report of HTTP 200/503 responses and latency.
+                <b>Analyze</b> live decisions in the report, with a sample incident in its appendix.
               </p>
             </li>
           </ol>
@@ -1436,7 +1413,7 @@ function About() {
         <div>
           <Icon name="help" />
           <span>
-            <b>Need help?</b> Each browser tab has its own demo session. Counters reset after 30 minutes of inactivity or a backend restart.
+            <b>Need help?</b> Each browser tab has its own demo session. Counters reset after 30 minutes of inactivity or a server restart.
           </span>
         </div>
       </Card>
@@ -1508,7 +1485,7 @@ function ProductPreview({ tab }: { tab: ShowcaseTab }) {
       <div className="tg-preview-top"><strong>{tab}</strong><span>● Demo · sample data</span></div>
       {tab === "Dashboard" && <>
         <div className="tg-preview-kpis">
-          {[["Requests", "128,492"], ["Allowed", "121,847"], ["Denied", "6,645"], ["Deny rate", "5.17%"], ["P95 latency", "84 ms"]].map(([label, value]) => <div className="tg-preview-kpi" key={label}><small>{label}</small><strong>{value}</strong></div>)}
+          {[["Requests", "128,492"], ["Allowed", "121,847"], ["Denied", "6,645"], ["Deny rate", "5.17%"], ["P95 processing", "0.12 ms"]].map(([label, value]) => <div className="tg-preview-kpi" key={label}><small>{label}</small><strong>{value}</strong></div>)}
         </div>
         <div className="tg-preview-columns">
           <div className="tg-preview-panel tg-preview-chart"><div className="tg-preview-panel-head"><strong>Request traffic</strong><span>Last 24 hours</span></div>
@@ -1588,7 +1565,7 @@ function Landing({ onEnter, ready, retrying }: { onEnter: () => void; ready: boo
   return <div className="marketing-page">
     <div className="marketing-dark">
       <header className="marketing-nav"><SiteBrand dark/><nav aria-label="Landing navigation"><a href="#features">Features</a><a href="#how-it-works">How it works</a><a href="#about-product">About</a></nav><div className="marketing-nav-actions"><span className="tg-landing-status"><span className="hero-pulse" /> LIVE DEMO</span></div></header>
-      <section className="marketing-hero"><div className="hero-copy"><div className="hero-eyebrow"><span className="hero-pulse"/> API TRAFFIC MANAGEMENT · LIVE DEMO</div><h1>Keep your APIs reliable under <em>any traffic.</em></h1><p>Configure rate limits, simulate request bursts, and understand API traffic behavior — all from one clear control plane.</p><div className="hero-buttons"><button type="button" className="marketing-primary tg-enter-button" onClick={onEnter} disabled={!ready}><span>{ready ? "Enter TrafficGovernor" : "Connecting to backend..."}</span>{ready ? <Icon name="arrow" size={20}/> : <span className="tg-start-spinner" aria-hidden="true"/>}</button></div><p className={`tg-start-note ${ready ? "ready" : ""}`} role="status">{ready ? "Backend connected" : retrying ? "Server not ready yet. Retrying automatically..." : "Starting cloud backend. This may take a minute or more."}</p><div className="hero-metrics"><div><strong>128,492</strong><span>Sample requests</span></div><div><strong>94.83%</strong><span>Sample allowed</span></div><div><strong>84 ms</strong><span>Sample P95 latency</span></div></div></div><TrafficAnimation/></section>
+      <section className="marketing-hero"><div className="hero-copy"><div className="hero-eyebrow"><span className="hero-pulse"/> API TRAFFIC MANAGEMENT · LIVE DEMO</div><h1>Keep your APIs reliable under <em>any traffic.</em></h1><p>Configure rate limits, simulate request bursts, and understand API traffic behavior — all from one clear control plane.</p><div className="hero-buttons"><button type="button" className="marketing-primary tg-enter-button" onClick={onEnter} disabled={!ready}><span>{ready ? "Enter TrafficGovernor" : "Connecting to backend..."}</span>{ready ? <Icon name="arrow" size={20}/> : <span className="tg-start-spinner" aria-hidden="true"/>}</button></div><p className={`tg-start-note ${ready ? "ready" : ""}`} role="status">{ready ? "Backend connected" : retrying ? "Server not ready yet. Retrying automatically..." : "Starting cloud backend. This may take a minute or more."}</p><div className="hero-metrics"><div><strong>128,492</strong><span>Sample requests</span></div><div><strong>94.83%</strong><span>Sample allowed</span></div><div><strong>0.12 ms</strong><span>Sample P95 processing time</span></div></div></div><TrafficAnimation/></section>
       <div className="hero-bottom-line"/>
     </div>
     <section className="product-showcase" id="features"><div className="marketing-section-head"><span className="marketing-kicker">EXPLORE THE CONTROL PLANE</span><h2>One workspace. Clearer traffic decisions.</h2><p>Explore the tools you'll find inside your TrafficGovernor dashboard.</p></div><div className="showcase-tabs" role="tablist" aria-label="Product features">{(["Dashboard","Policy Settings","Traffic Simulator","Metrics"] as ShowcaseTab[]).map(tab=><button key={tab} role="tab" aria-selected={showcaseTab===tab} className={showcaseTab===tab?"active":""} onClick={()=>setShowcaseTab(tab)}>{tab}</button>)}</div><div className="showcase-layout"><div className="showcase-description"><span className="marketing-kicker">{activeCopy.eyebrow}</span><h3>{activeCopy.heading}</h3><p>{activeCopy.description}</p><p className="tg-preview-hint">Preview only · Enter TrafficGovernor above to use the live dashboard.</p></div><ProductPreview tab={showcaseTab}/></div></section>
@@ -1652,6 +1629,7 @@ class ConsoleErrorBoundary extends Component<{ children: ReactNode; page: Page }
 
 export default function App() {
   const [screen, setScreen] = useState<"landing" | "console">(() => {
+    if (pageFromHash(window.location.hash)) return "console";
     try {
       const saved = sessionStorage.getItem(CURRENT_SCREEN_KEY);
       return saved === "console" ? "console" : "landing";
@@ -1688,6 +1666,8 @@ export default function App() {
     window.setTimeout(() => { void refreshServerMetrics(); }, 0);
   };
   const [page, setPage] = useState<Page>(() => {
+      const linked = pageFromHash(window.location.hash);
+      if (linked) return linked;
       try {
         const saved = sessionStorage.getItem(CURRENT_PAGE_KEY);
         return nav.some((item) => item.label === saved) ? (saved as Page) : "Dashboard";
@@ -1720,6 +1700,33 @@ export default function App() {
     } catch {
       // The application still works if storage is disabled.
     }
+  }, [screen, page]);
+
+  // Keep the address bar and the visible page in step, in both directions.
+  const replaceNextUrl = useRef(true); // the first sync must not add a history entry
+  useEffect(() => {
+    const { pathname, search, hash } = window.location;
+    const onRoute = pageFromHash(hash) !== null;
+    const target = screen === "console" ? ROUTES[page] : onRoute ? "" : hash;
+    const replace = replaceNextUrl.current;
+    replaceNextUrl.current = false;
+    if (target === hash) return;
+    window.history[replace ? "replaceState" : "pushState"](null, "", `${pathname}${search}${target}`);
+  }, [screen, page]);
+  useEffect(() => {
+    const showUrl = () => {
+      const linked = pageFromHash(window.location.hash);
+      if (linked) { setPage(linked); setScreen("console"); setMobile(false); }
+      else setScreen("landing");
+    };
+    // popstate covers Back/Forward and typed or clicked hash changes.
+    window.addEventListener("popstate", showUrl);
+    return () => window.removeEventListener("popstate", showUrl);
+  }, []);
+  // Every new screen starts at the top. Landing-page anchors keep their own position.
+  useLayoutEffect(() => {
+    if (screen === "landing" && window.location.hash.length > 1 && !pageFromHash(window.location.hash)) return;
+    window.scrollTo(0, 0);
   }, [screen, page]);
 
   async function fetchServerMetrics(): Promise<boolean> {
@@ -1833,7 +1840,10 @@ export default function App() {
     catch (err) { notify(`Reset failed: ${err instanceof Error ? err.message : "API unavailable"}`, true); }
   };
   useEffect(() => {
-    if (roleReady && role === "ops" && page === "Policy Settings") setPage("Dashboard");
+    if (roleReady && role === "ops" && page === "Policy Settings") {
+      replaceNextUrl.current = true; // so Back does not return to a blocked page
+      setPage("Dashboard");
+    }
   }, [roleReady, role, page]);
   useEffect(() => {
     try { sessionStorage.setItem(NOTIFICATION_STORAGE_KEY, JSON.stringify(notifications)); }
@@ -1851,8 +1861,8 @@ export default function App() {
     const stored = await saveBackendPolicy(toBackendPolicy(next));
     setPolicy(fromBackendPolicy(stored));
     setPolicyLoaded(true);
-    addEvent("policy", "Backend policy updated", `${stored.algorithm} saved to Python. Rate-limit histories were reset.`);
-    notify("Python backend policy saved successfully");
+    addEvent("policy", "Policy updated", `${stored.algorithm === "sliding_window" ? "Sliding Window" : "Token Bucket"} saved. Rate-limit histories were reset.`);
+    notify("Policy saved");
     await refreshServerMetrics();
   };
   useEffect(() => {
@@ -1884,10 +1894,9 @@ export default function App() {
     }
     setPage(p);
     setMobile(false);
-    window.scrollTo({ top: 0, behavior: "smooth" });
   };
   if (screen === "landing") return <Landing ready={startupReady} retrying={retrying} onEnter={() => { if (startupReady) { setPage("Dashboard"); setScreen("console"); } }} />;
-  if (!startupReady) return <div className="tg-start-screen" role="status"><span className="tg-start-spinner" aria-hidden="true"/><h1>Initializing TrafficGovernor</h1><p>{retrying ? "Backend unavailable. Retrying automatically..." : "Connecting to the Python backend..."}</p></div>;
+  if (!startupReady) return <div className="tg-start-screen" role="status"><span className="tg-start-spinner" aria-hidden="true"/><h1>Initializing TrafficGovernor</h1><p>{retrying ? "Server unavailable. Retrying automatically..." : "Connecting to the server..."}</p></div>;
   return (
     <div className={`app-shell ${theme === "dark" ? "theme-dark" : "theme-light"}`}>
       <aside className={mobile ? "open" : ""}>
@@ -1906,7 +1915,7 @@ export default function App() {
           <Icon name="close" />
         </button>
         <nav>
-          {nav.filter(n => role === "engineer" || n.label !== "Policy Settings").map((n, i) => (
+          {nav.filter(n => role === "engineer" || n.label !== "Policy Settings").map((n) => (
             <button
               key={n.label}
               className={page === n.label ? "active" : ""}
@@ -1915,7 +1924,7 @@ export default function App() {
               <Icon name={n.icon} />
               <span>{n.label}</span>
               {page === n.label && <Icon name="chevron" size={14} />}{" "}
-              {i === 2 && <small>LAB</small>}
+              {n.badge && <small>{n.badge}</small>}
             </button>
           ))}
         </nav>
@@ -1924,7 +1933,7 @@ export default function App() {
             <span />
             <div>
               <strong>Demo environment</strong>
-              <small>{metricsError ? "Backend disconnected" : liveMetrics ? "Python API connected" : "Connecting to backend"}</small>
+              <small>{metricsError ? "Server disconnected" : liveMetrics ? "API connected" : "Connecting to server"}</small>
             </div>
           </div>
           <div className="version">
@@ -2019,11 +2028,11 @@ export default function App() {
           </div>
         </header>
         <div className="content">
-          <div className="console-view-note" role="status">{!roleReady ? "Permissions unavailable: editing disabled" : role === "ops" ? "Network Ops view · Python rejects policy edits (HTTP 403)" : "Infrastructure Engineer view"} · {theme === "dark" ? "Dark mode" : "Light mode"} · {liveMetrics ? "Live Python metrics" : "Awaiting Python metrics"}</div>
+          <div className="console-view-note" role="status">{!roleReady ? "Permissions unavailable: editing disabled" : role === "ops" ? "Network Ops view · Policy editing is disabled" : "Infrastructure Engineer view"} · {theme === "dark" ? "Dark mode" : "Light mode"} · {liveMetrics ? "Live metrics" : "Awaiting metrics"}</div>
           <ConsoleErrorBoundary page={page}>
           {page === "Dashboard" && <Dashboard goTo={go} dynamicLogs={logs} policy={policy} history={history} liveMetrics={liveMetrics} metricsError={metricsError} policyLoaded={policyLoaded} />}
           {page === "Policy Settings" && roleReady && role === "engineer" && <PolicySettings notify={notify} policy={policy} onSave={savePolicy} />}
-          {page === "Traffic Simulator" && <Simulator onLogs={setLogs} onSimulation={recordSimulation} notify={notify} policy={policy} onEvent={addEvent} />}
+          {page === "Traffic Simulator" && <Simulator onSimulation={recordSimulation} notify={notify} policy={policy} onEvent={addEvent} />}
           {page === "Metrics" && <Metrics notify={notify} metrics={liveMetrics} onResetClient={resetOneClient} />}
           {page === "Analysis Report" && <AnalysisReport metrics={liveMetrics} logs={analysisLogs} metricsError={metricsError} />}
           {page === "About / Help" && <About />}

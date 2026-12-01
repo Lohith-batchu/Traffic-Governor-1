@@ -90,8 +90,9 @@ http://localhost:5173
  12. Open Metrics and explain per-client statistics.
  13. Demonstrate Sliding Window using a new client ID.
  14. Switch to Network Ops and show read-only access.
- 15. Open Analysis Report to show the Python-generated
-     offline status distribution and latency charts.
+ 15. Open Analysis Report, then expand "Appendix: sample
+     incident analysis" to show the Python-generated offline
+     status distribution and latency charts.
 
  ============================================================
  STEP 6: IF PORT 5001 IS ALREADY IN USE

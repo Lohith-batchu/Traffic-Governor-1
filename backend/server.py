@@ -81,7 +81,8 @@ ALLOWED_ORIGINS = {
     "http://127.0.0.1:5173",
     "http://localhost:5173",
     "http://localhost:5501",
-    "https://traffic-governor.vercel.app"
+    "https://traffic-governor.vercel.app",
+    "https://traffic-governor-git-fix-review-findings-team-e7f7.vercel.app"
 }
 
 class TrafficGovernorServer(BaseHTTPRequestHandler):
@@ -823,10 +824,16 @@ class TrafficGovernorServer(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+class DemoHTTPServer(HTTPServer):
+    # The simulator sends requests without waiting for replies, so allow more
+    # connections to queue than the default of 5.
+    request_queue_size = 64
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5001))
     host = "0.0.0.0" if "PORT" in os.environ else "127.0.0.1"
-    server = HTTPServer((host, port), TrafficGovernorServer)
+    server = DemoHTTPServer((host, port), TrafficGovernorServer)
     print(f"TrafficGovernor server started on port {port}")
     server.serve_forever()
 

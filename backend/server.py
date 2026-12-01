@@ -81,7 +81,8 @@ ALLOWED_ORIGINS = {
     "http://127.0.0.1:5173",
     "http://localhost:5173",
     "http://localhost:5501",
-    "https://traffic-governor.vercel.app"
+    "https://traffic-governor.vercel.app",
+    "https://traffic-governor-git-fix-review-findings-team-e7f7.vercel.app"
 }
 
 class TrafficGovernorServer(BaseHTTPRequestHandler):

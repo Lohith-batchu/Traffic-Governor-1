@@ -1148,7 +1148,10 @@ function LiveTrafficAnalysis({ metrics, logs, offline }: {
     .slice(0, 40)
     .reverse();
   const latency = recent.filter(item => Number.isFinite(item.latency_ms) && item.latency_ms >= 0);
+  // Axis ceiling: never below 1 ms, so a chart of tiny values keeps a readable scale.
   const maxLatency = Math.max(1, ...latency.map(item => item.latency_ms));
+  // Measured maximum, used for the screen-reader label (not the axis ceiling).
+  const highestLatency = Math.max(0, ...latency.map(item => item.latency_ms));
   // A fixed SVG coordinate system prevents labels and plots from stretching.
   const plotLeft = 55;
   const plotRight = 760;
@@ -1207,7 +1210,7 @@ function LiveTrafficAnalysis({ metrics, logs, offline }: {
         <h3>Recent processing time</h3>
         <p>Time spent inside the limiter for the latest {latency.length} requests (up to 40), excluding network.</p>
         {latencyPoints.length ? (
-          <svg viewBox="0 0 800 235" preserveAspectRatio="xMidYMid meet" role="img" aria-label={`Latency chart across ${latency.length} recent requests. Highest recorded latency ${maxLatency.toFixed(2)} milliseconds.`}>
+          <svg viewBox="0 0 800 235" preserveAspectRatio="xMidYMid meet" role="img" aria-label={`Latency chart across ${latency.length} recent requests. Highest recorded latency ${highestLatency.toFixed(2)} milliseconds.`}>
             <line x1="55" y1="188" x2="760" y2="188" className="axis" />
             <line x1="55" y1="28" x2="55" y2="188" className="axis" />
             <line x1="55" y1="28" x2="760" y2="28" className="latency-grid" />

@@ -958,7 +958,7 @@ function Simulator({
             <div className="burst-summary">
               <div>
                 <Icon name="bolt" size={18} />
-                <span>Estimated duration</span>
+                <span>Target send duration</span>
               </div>
               <strong>{validCount && validRate ? `${(count / rate).toFixed(1)} seconds` : "—"}</strong>
             </div>

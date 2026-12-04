@@ -267,6 +267,7 @@ const clients = [
 ];
 
 type SimulationDecision = (typeof baseLogs)[number] & {
+  requestNumber?: number;
   tokensRemaining?: number;
   retryAfterMs?: number;
 };
@@ -836,14 +837,12 @@ function PolicySettings({ notify, policy, onSave }: { notify: (s: string, isErro
   );
 }
 
-function Simulator({
+function useSimulation({
   notify,
-  policy,
   onEvent,
   onSimulation,
 }: {
   notify: (s: string, isError?: boolean) => void;
-  policy: Policy;
   onEvent: (kind: DemoNotification["kind"], title: string, description: string) => void;
   onSimulation: (items: SimulationDecision[]) => void;
 }) {
@@ -855,28 +854,35 @@ function Simulator({
   const [results, setResults] = useState<SimulationDecision[]>([]);
   const [achievedRate, setAchievedRate] = useState<number | null>(null);
   const [interrupted, setInterrupted] = useState(false);
+  const runningRef = useRef(false);
   const validCount = Number.isInteger(count) && count >= 1 && count <= 500;
   const validRate = Number.isFinite(rate) && rate > 0;
   const run = async () => {
+    if (runningRef.current) return;
     const cleanClient = client.trim();
     if (!cleanClient || cleanClient.length > 80 || !validCount || !validRate) {
       notify("Enter a valid client ID (1–80 chars), 1–500 requests and a positive send rate", true);
       return;
     }
+    runningRef.current = true;
     setRunning(true);
     setResults([]);
     setAchievedRate(null);
     setInterrupted(false);
+    let requestNumber = 0;
     try {
       const outcome = await runBurst<SimulationDecision>({
         count,
         rate,
         onProgress: setResults,
         send: async () => {
+          const number = ++requestNumber;
           const began = performance.now();
-          const time = new Date().toLocaleTimeString("en-GB", { hour12: false });
+          const sentAt = new Date();
+          const time = `${sentAt.toLocaleTimeString("en-GB", { hour12: false })}.${String(sentAt.getMilliseconds()).padStart(3, "0")}`;
           const response = await checkRequest(cleanClient);
           return {
+            requestNumber: number,
             time,
             client: cleanClient,
             // The limiter checks /check; the chosen endpoint is a descriptive label only.
@@ -903,8 +909,15 @@ function Simulator({
       onEvent("simulation", "API burst complete", `${count} real /check requests for ${cleanClient}: ${allowedCount} allowed, ${deniedCount} denied.`);
       if (deniedCount > 0) onEvent("limit", "Rate limit reached", `${deniedCount} of ${count} requests were denied with HTTP 429.`);
       notify(`Burst complete: ${allowedCount} allowed, ${deniedCount} denied`);
-    } finally { setRunning(false); }
+    } finally { runningRef.current = false; setRunning(false); }
   };
+  return { client, setClient, endpoint, setEndpoint, count, setCount, rate, setRate,
+    running, results, achievedRate, interrupted, validCount, validRate, run };
+}
+
+function Simulator({ simulation }: { simulation: ReturnType<typeof useSimulation> }) {
+  const { client, setClient, endpoint, setEndpoint, count, setCount, rate, setRate,
+    running, results, achievedRate, interrupted, validCount, validRate, run } = simulation;
   const allowed = results.filter((r) => r.code === 200).length,
     denied = results.length - allowed;
   return (
@@ -926,7 +939,7 @@ function Simulator({
               <p>Define the traffic pattern to simulate.</p>
             </div>
           </div>
-          <div className="sim-fields">
+          <fieldset className="sim-fields" disabled={running} style={{ border: 0, margin: 0, minWidth: 0 }}>
             <Field label="Client ID" hint="Rate limits are tracked by this identifier">
               <input value={client} onChange={(e) => setClient(e.target.value)} />
             </Field>
@@ -975,13 +988,13 @@ function Simulator({
                 </>
               )}
             </button>
-          </div>
+          </fieldset>
         </Card>
         <Card className="sim-console">
           <div className="card-head border">
             <div>
               <h2>Live response stream</h2>
-              <p>Real HTTP 200/429 responses appear as the limiter processes the burst.</p>
+              <p>Requests are listed in send order. Concurrent requests may reach the server in a different order.</p>
             </div>
             {running ? (
               <span className="waiting">Sending…</span>
@@ -998,8 +1011,8 @@ function Simulator({
               <div>
                 <Icon name="bolt" size={24} />
               </div>
-              <h3>Ready to simulate</h3>
-              <p>Configure a traffic pattern and send a burst to see live decisions.</p>
+              <h3>{running ? "Waiting for responses" : "Ready to simulate"}</h3>
+              <p>{running ? "Your burst is running. Progress is preserved when you change pages." : "Configure a traffic pattern and send a burst to see live decisions."}</p>
             </div>
           ) : (
             <>
@@ -1027,8 +1040,8 @@ function Simulator({
               )}
               <div className="console-list">
                 {results.map((r, i) => (
-                  <div className="console-row" key={i}>
-                    <span className="mono muted">{r.time}</span>
+                  <div className="console-row" key={r.requestNumber ?? i}>
+                    <span className="mono muted" title="Request number and local send time">#{r.requestNumber} · {r.time}</span>
                     <Status type={r.code === 200 ? "ok" : "bad"}>{r.status.toUpperCase()}</Status>
                     <span className="mono">
                       {r.code} {r.code === 200 ? "OK" : "TOO MANY REQUESTS"}
@@ -1060,7 +1073,8 @@ function Simulator({
   );
 }
 
-function Metrics({ notify, metrics, onResetClient }: {
+function Metrics({ notify, metrics, onResetClient, selection }: {
+  selection: { clientId: string } | null;
   notify: (s: string, isError?: boolean) => void;
   metrics: MetricsResponse | null;
   onResetClient: (id: string) => Promise<void>;
@@ -1069,6 +1083,9 @@ function Metrics({ notify, metrics, onResetClient }: {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("All clients");
   const [sort, setSort] = useState("requests");
+  useEffect(() => {
+    if (selection) { setQuery(selection.clientId); setFilter("All clients"); setPageIndex(0); }
+  }, [selection]);
   const clientsList = useMemo(() => Object.entries(metrics?.clients ?? {}).map(([id, data]) => ({
     id, requests: data.total, allowed: data.allowed, denied: data.denied,
     rate: data.total ? ((data.denied / data.total) * 100).toFixed(1) + "%" : "0.0%",
@@ -1876,15 +1893,16 @@ export default function App() {
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, []);
-  const searchResults = useMemo(() => {
+  const [metricsSelection, setMetricsSelection] = useState<{ clientId: string } | null>(null);
+  const searchResults = useMemo<Array<{ label: string; destination: Page; detail: string; clientId?: string }>>(() => {
     const q = globalQuery.trim().toLowerCase();
     if (!q) return nav.filter(n => role === "engineer" || n.label !== "Policy Settings").map((n) => ({ label: n.label, destination: n.label, detail: "Page" }));
     return [
       ...nav.filter((n) => n.label.toLowerCase().includes(q) && (role === "engineer" || n.label !== "Policy Settings")).map((n) => ({ label: n.label, destination: n.label, detail: "Page" })),
-      ...clients.filter((c) => c.id.toLowerCase().includes(q)).map((c) => ({ label: c.id, destination: "Metrics" as Page, detail: "Sample client · open Metrics" })),
+      ...Object.keys(liveMetrics?.clients ?? {}).filter(id => id.toLowerCase().includes(q)).map(id => ({ label: id, clientId: id, destination: "Metrics" as Page, detail: "Live client · filter Metrics" })),
       ...["/api/v1/orders", "/api/v1/products", "/api/v1/auth", "/api/v1/sync"].filter((e) => e.toLowerCase().includes(q)).map((e) => ({ label: e, destination: "Traffic Simulator" as Page, detail: "Demo endpoint" })),
     ];
-  }, [globalQuery, role]);
+  }, [globalQuery, role, liveMetrics]);
   const notify = (s: string, isError = false) => {
     setToastError(isError);
     setToast(s);
@@ -1898,6 +1916,7 @@ export default function App() {
     setPage(p);
     setMobile(false);
   };
+  const simulation = useSimulation({ notify, onEvent: addEvent, onSimulation: recordSimulation });
   if (screen === "landing") return <Landing ready={startupReady} retrying={retrying} onEnter={() => { if (startupReady) { setPage("Dashboard"); setScreen("console"); } }} />;
   if (!startupReady) return <div className="tg-start-screen" role="status"><span className="tg-start-spinner" aria-hidden="true"/><h1>Initializing TrafficGovernor</h1><p>{retrying ? "Server unavailable. Retrying automatically..." : "Connecting to the server..."}</p></div>;
   return (
@@ -2032,11 +2051,12 @@ export default function App() {
         </header>
         <div className="content">
           <div className="console-view-note" role="status">{!roleReady ? "Permissions unavailable: editing disabled" : role === "ops" ? "Network Ops view · Policy editing is disabled" : "Infrastructure Engineer view"} · {theme === "dark" ? "Dark mode" : "Light mode"} · {liveMetrics ? "Live metrics" : "Awaiting metrics"}</div>
+          {simulation.running && page !== "Traffic Simulator" && <p role="status">Simulation running: {simulation.results.length} of {simulation.count} responses received. <button className="btn secondary" onClick={() => go("Traffic Simulator")}>View simulation</button></p>}
           <ConsoleErrorBoundary page={page}>
           {page === "Dashboard" && <Dashboard goTo={go} dynamicLogs={logs} policy={policy} history={history} liveMetrics={liveMetrics} metricsError={metricsError} policyLoaded={policyLoaded} />}
           {page === "Policy Settings" && roleReady && role === "engineer" && <PolicySettings notify={notify} policy={policy} onSave={savePolicy} />}
-          {page === "Traffic Simulator" && <Simulator onSimulation={recordSimulation} notify={notify} policy={policy} onEvent={addEvent} />}
-          {page === "Metrics" && <Metrics notify={notify} metrics={liveMetrics} onResetClient={resetOneClient} />}
+          {page === "Traffic Simulator" && <Simulator simulation={simulation} />}
+          {page === "Metrics" && <Metrics notify={notify} metrics={liveMetrics} onResetClient={resetOneClient} selection={metricsSelection} />}
           {page === "Analysis Report" && <AnalysisReport metrics={liveMetrics} logs={analysisLogs} metricsError={metricsError} />}
           {page === "About / Help" && <About />}
           </ConsoleErrorBoundary>
@@ -2047,9 +2067,9 @@ export default function App() {
           <div className="global-search-dialog" role="dialog" aria-modal="true" aria-label="Search TrafficGovernor" onMouseDown={(e) => e.stopPropagation()}>
             <div className="global-search-input"><Icon name="search" size={19} /><input autoFocus placeholder="Search pages, clients or endpoints…" value={globalQuery} onChange={(e) => setGlobalQuery(e.target.value)} aria-label="Search" /><button onClick={() => setSearchOpen(false)} aria-label="Close search"><Icon name="close" size={18}/></button></div>
             <div className="global-search-results">
-              {searchResults.length ? searchResults.map((result, i) => <button key={`${result.detail}-${result.label}-${i}`} onClick={() => { go(result.destination); setSearchOpen(false); }}><span><b>{result.label}</b><small>{result.detail}</small></span><Icon name="arrow" size={16}/></button>) : <p>No matching pages, clients or endpoints.</p>}
+              {searchResults.length ? searchResults.map((result, i) => <button key={`${result.detail}-${result.label}-${i}`} onClick={() => { if (result.clientId !== undefined) setMetricsSelection({ clientId: result.clientId }); go(result.destination); setSearchOpen(false); }}><span><b>{result.label}</b><small>{result.detail}</small></span><Icon name="arrow" size={16}/></button>) : <p>No matching pages, clients or endpoints.</p>}
             </div>
-            <p className="global-search-hint">⌘K / Ctrl+K to open · Esc to close · Page navigation; suggested clients are examples</p>
+            <p className="global-search-hint">⌘K / Ctrl+K to open · Esc to close · Search pages and live clients in this session</p>
           </div>
         </div>
       )}
